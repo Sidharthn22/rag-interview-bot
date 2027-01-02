@@ -1,16 +1,16 @@
 import os
 
-# Prevent OpenMP/MKL/tokenizer deadlocks on Windows + CPU
-os.environ["TOKENIZERS_PARALLELISM"] = "false"
+# Prevent OpenMP/MKL deadlocks on CPU
 os.environ["OMP_NUM_THREADS"] = "1"
 
-import fitz  # PyMuPDF
+import pymupdf  # Replaces deprecated fitz import
 import faiss
 import numpy as np
-from sentence_transformers import SentenceTransformer
+from google import genai
+from google.genai import types
 
-# Loads once when the server starts (free, runs locally on your laptop)
-embedder = SentenceTransformer("all-MiniLM-L6-v2")
+# Uses GEMINI_API_KEY from your Render environment variables (or local .env)
+client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
 
 # Temporary in-memory storage (wiped & replaced on every new upload)
 store = {
@@ -20,8 +20,29 @@ store = {
     "jd_text": ""
 }
 
+def _embed_texts(texts: list[str]) -> np.ndarray:
+    """Embed text using Gemini API (tiny RAM footprint, no PyTorch)."""
+    if not texts:
+        return np.empty((0, 768), dtype="float32")
+
+    vectors = []
+    # Batch in groups of 100 to stay safely within API batch limits
+    batch_size = 100
+    for i in range(0, len(texts), batch_size):
+        batch = texts[i : i + batch_size]
+        response = client.models.embed_content(
+            model="gemini-embedding-001",
+            contents=batch,
+            config=types.EmbedContentConfig(output_dimensionality=768),
+        )
+        vectors.extend([e.values for e in response.embeddings])
+
+    arr = np.array(vectors, dtype="float32")
+    faiss.normalize_L2(arr)
+    return arr
+
 def extract_pdf_text(file_bytes: bytes) -> str:
-    doc = fitz.open(stream=file_bytes, filetype="pdf")
+    doc = pymupdf.open(stream=file_bytes, filetype="pdf")
     full_text = []
     for page_num, page in enumerate(doc, start=1):
         text = page.get_text("text").strip()
@@ -35,12 +56,7 @@ def semantic_chunk(text: str, threshold: float = 0.45) -> list[str]:
         return []
 
     print(f"Encoding {len(sentences)} sentences...", flush=True)
-    embeddings = embedder.encode(
-        sentences,
-        normalize_embeddings=True,
-        batch_size=32,
-        show_progress_bar=False,
-    )
+    embeddings = _embed_texts(sentences)
     chunks = []
     current_chunk = [sentences[0]]
 
@@ -71,12 +87,7 @@ def build_index(resume_text: str, jd_text: str, level: str):
         return 0
 
     print(f"Encoding {len(all_chunks)} chunks for FAISS...", flush=True)
-    vectors = embedder.encode(
-        all_chunks,
-        normalize_embeddings=True,
-        batch_size=32,
-        show_progress_bar=False,
-    ).astype("float32")
+    vectors = _embed_texts(all_chunks)
     index = faiss.IndexFlatIP(vectors.shape[1])
     index.add(vectors)
 
@@ -87,10 +98,6 @@ def build_index(resume_text: str, jd_text: str, level: str):
 def retrieve(query: str, top_k: int = 4) -> list[str]:
     if store["index"] is None or not store["chunks"]:
         return []
-    q_vec = embedder.encode(
-        [query],
-        normalize_embeddings=True,
-        show_progress_bar=False,
-    ).astype("float32")
+    q_vec = _embed_texts([query])
     _, indices = store["index"].search(q_vec, min(top_k, len(store["chunks"])))
-    return [store["chunks"][i] for i in indices[0]]
+    return [store["chunks"][i] for i in indices[0] if i != -1]
