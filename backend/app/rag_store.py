@@ -1,4 +1,7 @@
 import os
+from dotenv import load_dotenv
+
+load_dotenv()  # Loads GEMINI_API_KEY from backend/.env locally
 
 # Prevent OpenMP/MKL deadlocks on CPU
 os.environ["OMP_NUM_THREADS"] = "1"
